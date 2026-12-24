@@ -125,10 +125,20 @@ sealed class HttpLogShipper : IDisposable
     {
         try
         {
+            // A single pass keeps working while it is making progress: shipping a full
+            // batch, shipping from a file that is not the newest one, or performing
+            // housekeeping (advancing the bookmark past a drained file, or deleting a
+            // drained file). This lets one pass - the final pass run by Dispose() in
+            // particular - cross any number of buffer file boundaries, instead of
+            // leaving the newest file unshipped until a later pass runs. A pass that
+            // makes no progress ends the loop, so the work here is bounded by the
+            // buffered events and files.
             int count;
+            bool continueDraining;
             do
             {
                 count = 0;
+                continueDraining = false;
 
                 using var bookmarkFile = _fileSet.OpenBookmarkFile();
                 var position = bookmarkFile.TryReadBookmark();
@@ -160,6 +170,7 @@ sealed class HttpLogShipper : IDisposable
                         _connectionSchedule.MarkSuccess();
                         bookmarkFile.WriteBookmark(position);
                         _controlledSwitch.Update(result.MinimumAcceptedLevel);
+                        continueDraining = MayHaveMoreToShip(count, position, files);
                     }
                     else if (result.StatusCode is HttpStatusCode.BadRequest or HttpStatusCode.RequestEntityTooLarge)
                     {
@@ -169,6 +180,7 @@ sealed class HttpLogShipper : IDisposable
                         await DumpInvalidPayloadAsync(result.StatusCode, payload).ConfigureAwait(false);
 
                         bookmarkFile.WriteBookmark(position);
+                        continueDraining = MayHaveMoreToShip(count, position, files);
                     }
                     else
                     {
@@ -197,6 +209,7 @@ sealed class HttpLogShipper : IDisposable
                         FileIsUnlockedAndUnextended(position))
                     {
                         bookmarkFile.WriteBookmark(new FileSetPosition(0, files[1]));
+                        continueDraining = true;
                     }
 
                     if (files.Length > 2)
@@ -204,9 +217,10 @@ sealed class HttpLogShipper : IDisposable
                         // By this point, we expect writers to have relinquished locks
                         // on the oldest file.
                         IOFile.Delete(files[0]);
+                        continueDraining = true;
                     }
                 }
-            } while (count == _batchPostingLimit);
+            } while (continueDraining);
         }
         catch (Exception ex)
         {
@@ -224,6 +238,17 @@ sealed class HttpLogShipper : IDisposable
                     SetTimer();
             }
         }
+    }
+
+    // After shipping, another pass is worthwhile if the batch was full (the current
+    // file may hold more events), or if events were shipped from a file other than
+    // the newest buffer file (a subsequent pass can advance the bookmark and move on
+    // to the newer files). When a partial batch from the newest file has been shipped,
+    // the shipper is caught up.
+    bool MayHaveMoreToShip(int count, FileSetPosition position, string[] files)
+    {
+        return count == _batchPostingLimit ||
+               count > 0 && position.File != files.LastOrDefault();
     }
 
     Task DumpInvalidPayloadAsync(HttpStatusCode statusCode, string payload)
